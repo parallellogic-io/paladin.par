@@ -1444,3 +1444,78 @@ func TestBlockListenerClosedBeforeEstablishingBlockHeight(t *testing.T) {
 	bl.listenLoop(&listenerInitiated)
 
 }
+
+func TestBlockListenerParallelSiblingResolvesToRank0(t *testing.T) {
+
+	ctx, cancelCtx := context.WithCancel(context.Background())
+	bl, mRPC := newTestBlockListenerConf(t, ctx, &pldconf.BlockIndexerConfig{
+		ParallelBlocks: confutil.P(true),
+	})
+	bl.blockPollingInterval = 1 * time.Microsecond
+	done := func() {
+		cancelCtx()
+		bl.waitClosed()
+	}
+
+	block1000Hash := ethtypes.MustNewHexBytes0xPrefix(pldtypes.RandHex(32))
+	block1001Hash := ethtypes.MustNewHexBytes0xPrefix(pldtypes.RandHex(32))        // rank 0 at height 1001
+	block1001SiblingHash := ethtypes.MustNewHexBytes0xPrefix(pldtypes.RandHex(32)) // rank 1 at height 1001
+
+	mRPC.On("CallRPC", mock.Anything, mock.Anything, "eth_blockNumber").Return(nil).Run(func(args mock.Arguments) {
+		hbh := args[1].(*ethtypes.HexUint64)
+		*hbh = ethtypes.HexUint64(1000)
+	}).Once()
+	mRPC.On("CallRPC", mock.Anything, mock.Anything, "eth_newBlockFilter").Return(nil).Run(func(args mock.Arguments) {
+		hbh := args[1].(*string)
+		*hbh = testBlockFilterID1
+	})
+	// The block filter notifies us of the sibling hash (as Besu does for parallel heads)
+	mRPC.On("CallRPC", mock.Anything, mock.Anything, "eth_getFilterChanges", []interface{}{testBlockFilterID1}).Return(nil).Run(func(args mock.Arguments) {
+		hbh := args[1].(*[]ethtypes.HexBytes0xPrefix)
+		*hbh = []ethtypes.HexBytes0xPrefix{
+			block1001SiblingHash,
+			block1001Hash,
+		}
+	}).Once()
+	mRPC.On("CallRPC", mock.Anything, mock.Anything, "eth_getFilterChanges", mock.Anything).Return(nil)
+
+	mRPC.On("CallRPC", mock.Anything, mock.Anything, "eth_getBlockByHash", mock.MatchedBy(func(params []interface{}) bool {
+		return params[0].(string) == block1001SiblingHash.String() && params[1].(bool)
+	})).Return(nil).Run(func(args mock.Arguments) {
+		*args[1].(**BlockInfoJSONRPC) = &BlockInfoJSONRPC{
+			Number:     ethtypes.HexUint64(1001),
+			Hash:       block1001SiblingHash,
+			ParentHash: block1000Hash,
+		}
+	})
+	mRPC.On("CallRPC", mock.Anything, mock.Anything, "eth_getBlockByHash", mock.MatchedBy(func(params []interface{}) bool {
+		return params[0].(string) == block1001Hash.String() && params[1].(bool)
+	})).Return(nil).Run(func(args mock.Arguments) {
+		*args[1].(**BlockInfoJSONRPC) = &BlockInfoJSONRPC{
+			Number:     ethtypes.HexUint64(1001),
+			Hash:       block1001Hash,
+			ParentHash: block1000Hash,
+		}
+	})
+
+	// Rank-0 resolution for the sibling notification
+	mRPC.On("CallRPC", mock.Anything, mock.Anything, "eth_getBlockByNumber", mock.Anything).Return(nil).Run(func(args mock.Arguments) {
+		*args[1].(**BlockInfoJSONRPC) = &BlockInfoJSONRPC{
+			Number:     ethtypes.HexUint64(1001),
+			Hash:       block1001Hash,
+			ParentHash: block1000Hash,
+		}
+	})
+
+	bl.start()
+
+	// Both notifications resolve to the rank-0 block - only one notification emitted
+	assert.Equal(t, block1001Hash, (<-bl.channel()).Hash)
+
+	done()
+	<-bl.listenLoopDone
+
+	assert.Equal(t, uint64(1001), bl.highestBlock)
+	assert.Equal(t, 1, bl.canonicalChain.Len())
+	assert.Equal(t, block1001Hash, bl.canonicalChain.Front().Value.(*BlockInfoJSONRPC).Hash)
+}

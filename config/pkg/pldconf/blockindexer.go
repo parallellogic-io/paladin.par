@@ -33,6 +33,7 @@ type BlockIndexerConfig struct {
 	Retry                   RetryConfig        `json:"retry"`
 	IgnoredTransactionTypes []int64            `json:"ignoredTransactionTypes"`
 	InsertDBBatchSize       *int               `json:"insertDBBatchSize"` // Amount of tx and events to insert in a single DB transaction
+	ParallelBlocks          *bool              `json:"parallelBlocks"` // Set true for chains producing parallel (sibling) blocks per height, e.g. Besu with eth_getBlockByNumberAndRank
 }
 
 type EventStreamsConfig struct {
@@ -49,6 +50,7 @@ var BlockIndexerDefaults = BlockIndexerConfig{
 	BlockPollingInterval:    confutil.P("10s"),
 	IgnoredTransactionTypes: []int64{0x7e},
 	InsertDBBatchSize:       confutil.P(5000),
+	ParallelBlocks:          confutil.P(false),
 	EventStreams: EventStreamsConfig{
 		BlockDispatchQueueLength: confutil.P(100),
 		CatchUpQueryPageSize:     confutil.P(100),

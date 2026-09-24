@@ -19,6 +19,7 @@ package blockindexer
 import (
 	"container/list"
 	"context"
+	"fmt"
 	"strings"
 	"sync"
 	"time"
@@ -54,6 +55,7 @@ type blockListener struct {
 	canonicalChain             *list.List
 	retry                      *retry.Retry
 	newBlocks                  chan *BlockInfoJSONRPC
+	parallelBlocks             bool
 }
 
 func newBlockListener(ctx context.Context, conf *pldconf.BlockIndexerConfig, wsConfig *pldconf.WSClientConfig) (bl *blockListener, err error) {
@@ -68,6 +70,7 @@ func newBlockListener(ctx context.Context, conf *pldconf.BlockIndexerConfig, wsC
 		unstableHeadLength:         chainHeadCacheLen,
 		retry:                      retry.NewRetryIndefinite(&conf.Retry),
 		newBlocks:                  make(chan *BlockInfoJSONRPC, chainHeadCacheLen),
+		parallelBlocks:             confutil.Bool(conf.ParallelBlocks, *pldconf.BlockIndexerDefaults.ParallelBlocks),
 	}
 	bl.wsConn, err = rpcclient.NewWSClient(ctx, wsConfig)
 	if err != nil {
@@ -190,6 +193,47 @@ func (bl *blockListener) getBlockInfoByNumber(ctx context.Context, blockNumber e
 	return info, nil
 }
 
+// getBlockInfoByNumberAndRank fetches a specific rank (parallel sibling) of a block height.
+// Returns nil when the rank does not exist at that height. Only valid against nodes
+// implementing eth_getBlockByNumberAndRank (e.g. Besu with parallel block support).
+func (bl *blockListener) getBlockInfoByNumberAndRank(ctx context.Context, blockNumber ethtypes.HexUint64, rank uint64) (*BlockInfoJSONRPC, error) {
+	var info *BlockInfoJSONRPC
+	log.L(ctx).Debugf("Fetching block by number %d rank %d", blockNumber, rank)
+	err := bl.wsConn.CallRPC(ctx, &info, "eth_getBlockByNumberAndRank", blockNumber, true, fmt.Sprintf("0x%x", rank))
+	if err != nil {
+		if isNotFound(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return info, nil
+}
+
+// maxParallelRanks is a safety cap on the number of sibling ranks we iterate per height
+const maxParallelRanks = 64
+
+// getAllBlockInfosByNumber fetches every rank at a block height, in rank order.
+// Parallel block ranks are sparse: a rank has no block when its proposer slot was
+// not selected for that height, so we cannot stop scanning at the first empty rank.
+// The total number of ranks is a network parameter that Paladin cannot discover via
+// RPC, so we scan the full maxParallelRanks range and collect every rank that
+// produced a block.
+// On a node without parallel block support (or with only a rank-0 block) it returns
+// just the rank-0 block. Returns nil if the height does not exist at all.
+func (bl *blockListener) getAllBlockInfosByNumber(ctx context.Context, blockNumber ethtypes.HexUint64) ([]*BlockInfoJSONRPC, error) {
+	var blocks []*BlockInfoJSONRPC
+	for rank := uint64(0); rank < maxParallelRanks; rank++ {
+		bi, err := bl.getBlockInfoByNumberAndRank(ctx, blockNumber, rank)
+		if err != nil {
+			return nil, err
+		}
+		if bi != nil {
+			blocks = append(blocks, bi)
+		}
+	}
+	return blocks, nil
+}
+
 func (bl *blockListener) listenLoop(listenerInitiated *chan struct{}) {
 	defer close(bl.listenLoopDone)
 
@@ -249,6 +293,13 @@ func (bl *blockListener) listenLoop(listenerInitiated *chan struct{}) {
 			for _, h := range blockHashes {
 				// Do a lookup of the block (which will then go into our cache).
 				bi, err := bl.getBlockInfoByHash(bl.ctx, h.String())
+				if err == nil && bi != nil && bl.parallelBlocks {
+					// On chains with parallel blocks the block filter notifies us of every
+					// sibling rank, not just the canonical (rank 0) head. Resolve the
+					// notification to the rank-0 block so siblings never enter the
+					// canonical chain view and trigger false re-orgs.
+					bi, err = bl.getBlockInfoByNumber(bl.ctx, bi.Number)
+				}
 				switch {
 				case err != nil:
 					log.L(bl.ctx).Debugf("Failed to query block '%s': %s", h, err)

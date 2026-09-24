@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math/big"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1989,4 +1990,243 @@ func TestGetLatestConfirmedBlockMetadata(t *testing.T) {
 	block, err := bi.GetLatestConfirmedBlockMetadata(ctx)
 	require.NoError(t, err)
 	assert.Equal(t, expected, block)
+}
+
+// mockParallelRankRPCCalls mocks eth_getBlockByNumberAndRank for parallel block tests.
+// blocks provides the rank-0 block per height (indexed by block number), siblings
+// maps each height to the set of additional ranks that produced a block, keyed by
+// rank index. Ranks are sparse - a rank with no entry returns null, mirroring Besu
+// where only the lowest selected rank per client produces a block at a height.
+func mockParallelRankRPCCalls(t *testing.T, mRPC *rpcclientmocks.WSClient, blocks []*BlockInfoJSONRPC, siblings map[uint64]map[uint64]*BlockInfoJSONRPC) {
+	mRPC.On("CallRPC", mock.Anything, mock.Anything, "eth_getBlockByNumberAndRank", mock.Anything).
+		Return(nil).
+		Run(func(args mock.Arguments) {
+			blockReturn := args[1].(**BlockInfoJSONRPC)
+			params := args[3].([]interface{})
+			blockNumber := uint64(params[0].(ethtypes.HexUint64))
+			rank, err := strconv.ParseUint(strings.TrimPrefix(params[2].(string), "0x"), 16, 64)
+			require.NoError(t, err)
+			var block *BlockInfoJSONRPC
+			if rank == 0 {
+				if blockNumber < uint64(len(blocks)) {
+					block = blocks[blockNumber]
+				}
+			} else {
+				block = siblings[blockNumber][rank]
+			}
+			*blockReturn = block
+		}).Maybe()
+}
+
+func TestBlockIndexerParallelBlocksMergeSiblings(t *testing.T) {
+	ctx, bi, mRPC, blDone := newTestBlockIndexerConf(t, &pldconf.BlockIndexerConfig{
+		CommitBatchSize: confutil.P(1), // makes testing simpler
+		FromBlock:       json.RawMessage(`0`),
+		ParallelBlocks:  confutil.P(true),
+	})
+	defer blDone()
+
+	blocks, receipts := testBlockArray(t, 5)
+
+	// Add a rank-1 sibling block at height 2 carrying its own transaction
+	txType := ethtypes.NewHexInteger64(2)
+	siblingTxHash := ethtypes.MustNewHexBytes0xPrefix(pldtypes.RandHex(32))
+	siblingTx := &PartialTransactionInfo{
+		Hash:  siblingTxHash,
+		From:  ethtypes.MustNewAddress(pldtypes.RandHex(20)),
+		Nonce: 0,
+		Type:  txType,
+	}
+	siblingBlock := &BlockInfoJSONRPC{
+		Number:       blocks[2].Number,
+		Hash:         ethtypes.MustNewHexBytes0xPrefix(pldtypes.RandHex(32)),
+		ParentHash:   blocks[2].ParentHash,
+		Transactions: []*PartialTransactionInfo{siblingTx},
+	}
+	receipts[siblingBlock.Hash.String()] = []*TXReceiptJSONRPC{
+		{
+			TransactionHash: siblingTxHash,
+			From:            siblingTx.From,
+			To:              ethtypes.MustNewAddress(pldtypes.RandHex(20)),
+			Type:            txType,
+			BlockNumber:     siblingBlock.Number,
+			BlockHash:       siblingBlock.Hash,
+			Status:          ethtypes.NewHexInteger64(1),
+			Logs: []*LogJSONRPC{
+				// LogIndex is relative to the sibling block - remapped on merge
+				{Address: ethtypes.MustNewAddress(pldtypes.RandHex(20)), BlockNumber: siblingBlock.Number, LogIndex: 0, TransactionIndex: 0, TransactionHash: siblingTxHash, Topics: []ethtypes.HexBytes0xPrefix{topicA}},
+			},
+		},
+	}
+
+	mockBlocksRPCCalls(mRPC, blocks, receipts)
+	mockParallelRankRPCCalls(t, mRPC, blocks, map[uint64]map[uint64]*BlockInfoJSONRPC{
+		2: {1: siblingBlock},
+	})
+
+	bi.requiredConfirmations = 0
+
+	utBatchNotify := make(chan []*pldapi.IndexedBlock)
+	addBlockPostCommit(bi, func(blocks []*pldapi.IndexedBlock) { utBatchNotify <- blocks })
+
+	bi.startOrReset() // do not start block listener
+
+	for i := 0; i < len(blocks); i++ {
+		notifiedBlocks := <-utBatchNotify
+		assert.Len(t, notifiedBlocks, 1)
+		checkIndexedBlockEqual(t, blocks[i], notifiedBlocks[0])
+	}
+
+	// Height 2 should have both the rank-0 and the rank-1 transaction indexed in rank order
+	indexedTXs, err := bi.GetBlockTransactionsByNumber(ctx, int64(blocks[2].Number))
+	require.NoError(t, err)
+	require.Len(t, indexedTXs, 2)
+	assert.Equal(t, receipts[blocks[2].Hash.String()][0].TransactionHash.String(), indexedTXs[0].Hash.String())
+	assert.Equal(t, int64(0), indexedTXs[0].TransactionIndex)
+	assert.Equal(t, siblingTxHash.String(), indexedTXs[1].Hash.String())
+	assert.Equal(t, int64(1), indexedTXs[1].TransactionIndex)
+
+	// The sibling's event is remapped after the rank-0 block's three events
+	siblingEvents, err := bi.GetTransactionEventsByHash(ctx, pldtypes.Bytes32(siblingTxHash))
+	require.NoError(t, err)
+	require.Len(t, siblingEvents, 1)
+	assert.Equal(t, int64(1), siblingEvents[0].TransactionIndex)
+	assert.Equal(t, int64(3), siblingEvents[0].LogIndex)
+}
+
+func TestBlockIndexerParallelBlocksEmptyRank0SiblingHasTx(t *testing.T) {
+	ctx, bi, mRPC, blDone := newTestBlockIndexerConf(t, &pldconf.BlockIndexerConfig{
+		CommitBatchSize: confutil.P(1),
+		FromBlock:       json.RawMessage(`0`),
+		ParallelBlocks:  confutil.P(true),
+	})
+	defer blDone()
+
+	blocks, receipts := testBlockArray(t, 3)
+
+	// Make height 1's rank-0 block empty - the sibling carries the only transaction
+	blocks[1].Transactions = nil
+	receipts[blocks[1].Hash.String()] = []*TXReceiptJSONRPC{}
+
+	txType := ethtypes.NewHexInteger64(2)
+	siblingTxHash := ethtypes.MustNewHexBytes0xPrefix(pldtypes.RandHex(32))
+	siblingTx := &PartialTransactionInfo{
+		Hash:  siblingTxHash,
+		From:  ethtypes.MustNewAddress(pldtypes.RandHex(20)),
+		Nonce: 0,
+		Type:  txType,
+	}
+	siblingBlock := &BlockInfoJSONRPC{
+		Number:       blocks[1].Number,
+		Hash:         ethtypes.MustNewHexBytes0xPrefix(pldtypes.RandHex(32)),
+		ParentHash:   blocks[1].ParentHash,
+		Transactions: []*PartialTransactionInfo{siblingTx},
+	}
+	receipts[siblingBlock.Hash.String()] = []*TXReceiptJSONRPC{
+		{
+			TransactionHash: siblingTxHash,
+			From:            siblingTx.From,
+			To:              ethtypes.MustNewAddress(pldtypes.RandHex(20)),
+			Type:            txType,
+			BlockNumber:     siblingBlock.Number,
+			BlockHash:       siblingBlock.Hash,
+			Status:          ethtypes.NewHexInteger64(1),
+		},
+	}
+
+	mockBlocksRPCCalls(mRPC, blocks, receipts)
+	mockParallelRankRPCCalls(t, mRPC, blocks, map[uint64]map[uint64]*BlockInfoJSONRPC{
+		1: {1: siblingBlock},
+	})
+
+	bi.requiredConfirmations = 0
+
+	utBatchNotify := make(chan []*pldapi.IndexedBlock)
+	addBlockPostCommit(bi, func(blocks []*pldapi.IndexedBlock) { utBatchNotify <- blocks })
+
+	bi.startOrReset() // do not start block listener
+
+	for i := 0; i < len(blocks); i++ {
+		notifiedBlocks := <-utBatchNotify
+		assert.Len(t, notifiedBlocks, 1)
+		checkIndexedBlockEqual(t, blocks[i], notifiedBlocks[0])
+	}
+
+	// The sibling transaction must be indexed even though rank 0 was empty
+	indexedTXs, err := bi.GetBlockTransactionsByNumber(ctx, int64(blocks[1].Number))
+	require.NoError(t, err)
+	require.Len(t, indexedTXs, 1)
+	assert.Equal(t, siblingTxHash.String(), indexedTXs[0].Hash.String())
+	assert.Equal(t, int64(0), indexedTXs[0].TransactionIndex)
+}
+
+// Regression test for sparse parallel ranks. Besu only produces a block for the
+// lowest selected rank per client at a height, so a transaction-carrying sibling
+// can sit behind null rank gaps (e.g. ranks 1-3 empty, sibling at rank 4). The
+// indexer must not stop scanning at the first null rank.
+func TestBlockIndexerParallelBlocksSparseRanks(t *testing.T) {
+	ctx, bi, mRPC, blDone := newTestBlockIndexerConf(t, &pldconf.BlockIndexerConfig{
+		CommitBatchSize: confutil.P(1),
+		FromBlock:       json.RawMessage(`0`),
+		ParallelBlocks:  confutil.P(true),
+	})
+	defer blDone()
+
+	blocks, receipts := testBlockArray(t, 3)
+
+	// Height 1's rank-0 block is empty - the transaction lives in a sibling at rank 4,
+	// with ranks 1, 2 and 3 returning null (no block produced for those ranks).
+	blocks[1].Transactions = nil
+	receipts[blocks[1].Hash.String()] = []*TXReceiptJSONRPC{}
+
+	txType := ethtypes.NewHexInteger64(2)
+	siblingTxHash := ethtypes.MustNewHexBytes0xPrefix(pldtypes.RandHex(32))
+	siblingTx := &PartialTransactionInfo{
+		Hash:  siblingTxHash,
+		From:  ethtypes.MustNewAddress(pldtypes.RandHex(20)),
+		Nonce: 0,
+		Type:  txType,
+	}
+	siblingBlock := &BlockInfoJSONRPC{
+		Number:       blocks[1].Number,
+		Hash:         ethtypes.MustNewHexBytes0xPrefix(pldtypes.RandHex(32)),
+		ParentHash:   blocks[1].ParentHash,
+		Transactions: []*PartialTransactionInfo{siblingTx},
+	}
+	receipts[siblingBlock.Hash.String()] = []*TXReceiptJSONRPC{
+		{
+			TransactionHash: siblingTxHash,
+			From:            siblingTx.From,
+			To:              ethtypes.MustNewAddress(pldtypes.RandHex(20)),
+			Type:            txType,
+			BlockNumber:     siblingBlock.Number,
+			BlockHash:       siblingBlock.Hash,
+			Status:          ethtypes.NewHexInteger64(1),
+		},
+	}
+
+	mockBlocksRPCCalls(mRPC, blocks, receipts)
+	mockParallelRankRPCCalls(t, mRPC, blocks, map[uint64]map[uint64]*BlockInfoJSONRPC{
+		1: {4: siblingBlock}, // sparse: only rank 4 produced a block at height 1
+	})
+
+	bi.requiredConfirmations = 0
+
+	utBatchNotify := make(chan []*pldapi.IndexedBlock)
+	addBlockPostCommit(bi, func(blocks []*pldapi.IndexedBlock) { utBatchNotify <- blocks })
+
+	bi.startOrReset() // do not start block listener
+
+	for i := 0; i < len(blocks); i++ {
+		notifiedBlocks := <-utBatchNotify
+		assert.Len(t, notifiedBlocks, 1)
+		checkIndexedBlockEqual(t, blocks[i], notifiedBlocks[0])
+	}
+
+	// The rank-4 sibling transaction must be indexed despite the null ranks before it
+	indexedTXs, err := bi.GetBlockTransactionsByNumber(ctx, int64(blocks[1].Number))
+	require.NoError(t, err)
+	require.Len(t, indexedTXs, 1)
+	assert.Equal(t, siblingTxHash.String(), indexedTXs[0].Hash.String())
+	assert.Equal(t, int64(0), indexedTXs[0].TransactionIndex)
 }

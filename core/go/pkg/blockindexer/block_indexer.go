@@ -113,6 +113,7 @@ type blockIndexer struct {
 	dispatcherDone             chan struct{}
 	rpcModule                  *rpcserver.RPCModule
 	ignoredTransactionTypes    []int64
+	parallelBlocks             bool
 }
 
 func NewBlockIndexer(ctx context.Context, config *pldconf.BlockIndexerConfig, wsConfig *pldconf.WSClientConfig, persistence persistence.Persistence) (_ BlockIndexer, err error) {
@@ -144,6 +145,7 @@ func newBlockIndexer(ctx context.Context, conf *pldconf.BlockIndexerConfig, pers
 		esCatchUpQueryPageSize:     confutil.IntMin(conf.EventStreams.CatchUpQueryPageSize, 0, *pldconf.BlockIndexerDefaults.EventStreams.CatchUpQueryPageSize),
 		dispatcherTap:              make(chan struct{}, 1),
 		ignoredTransactionTypes:    confutil.Int64Slice(conf.IgnoredTransactionTypes, pldconf.BlockIndexerDefaults.IgnoredTransactionTypes),
+		parallelBlocks:             confutil.Bool(conf.ParallelBlocks, *pldconf.BlockIndexerDefaults.ParallelBlocks),
 	}
 	bi.highestConfirmedBlock.Store(&ConfirmedBlockMetadata{Number: -1, Timestamp: -1})
 	bi.fromBlock, err = bi.getFromBlock(ctx, conf.FromBlock, pldconf.BlockIndexerDefaults.FromBlock)
@@ -450,7 +452,9 @@ func (bi *blockIndexer) dispatchEnrich(ctx context.Context, batch *blockWriterBa
 	batch.blocks = append(batch.blocks, toDispatch)
 	batch.summaries = append(batch.summaries, fmt.Sprintf("%s/%d", toDispatch.Hash.String(), toDispatch.Number))
 	batch.receiptResults = append(batch.receiptResults, nil)
-	if len(toDispatch.Transactions) > 0 {
+	if len(toDispatch.Transactions) > 0 || bi.parallelBlocks {
+		// With parallel blocks we must hydrate even when rank 0 has no transactions,
+		// as a sibling rank at the same height might carry transactions
 		batch.receipts = append(batch.receipts, nil)
 		batch.wg.Add(1) // we need to wait for this to return
 		go bi.hydrateBlock(ctx, batch, blockIndex)
@@ -528,45 +532,91 @@ func (bi *blockIndexer) dispatcher(ctx context.Context) {
 	}
 }
 
-func (bi *blockIndexer) hydrateBlock(ctx context.Context, batch *blockWriterBatch, blockIndex int) {
-	defer batch.wg.Done()
-	err := bi.retry.Do(ctx, func(attempt int) (bool, error) {
-		// We use eth_getBlockReceipts, which takes either a number or a hash (supported by Besu and go-ethereum)
-		rpcErr := bi.wsConn.CallRPC(ctx, &batch.receipts[blockIndex], "eth_getBlockReceipts", batch.blocks[blockIndex].Hash)
-		if rpcErr != nil || batch.receipts[blockIndex] == nil {
+// getBlockReceipts fetches all receipts for a single block hash with retry.
+// We use eth_getBlockReceipts, which takes either a number or a hash (supported by Besu and go-ethereum)
+func (bi *blockIndexer) getBlockReceipts(ctx context.Context, block *BlockInfoJSONRPC, summary string) (receipts []*TXReceiptJSONRPC, err error) {
+	err = bi.retry.Do(ctx, func(attempt int) (bool, error) {
+		rpcErr := bi.wsConn.CallRPC(ctx, &receipts, "eth_getBlockReceipts", block.Hash)
+		if rpcErr != nil || receipts == nil {
 			var err error = rpcErr
 			retry := true
-			log.L(ctx).Errorf("Failed to query block %s: %v", batch.summaries[blockIndex], rpcErr)
+			log.L(ctx).Errorf("Failed to query block %s: %v", summary, rpcErr)
 			if err == nil {
 				// TODO: We've seen this with Besu instead of an error, and need to diagnose
 				// Convert to a not found, but DO retry here.
 				log.L(ctx).Warnf("Blockchain node returned null from eth_getBlockReceipts")
-				err = i18n.NewError(ctx, msgs.MsgBlockIndexerConfirmedBlockNotFound, batch.blocks[blockIndex].Hash, batch.blocks[blockIndex].Number)
+				err = i18n.NewError(ctx, msgs.MsgBlockIndexerConfirmedBlockNotFound, block.Hash, block.Number)
 			} else if isNotFound(err) {
 				// If we get a not-found, that's an indication the confirmations are not set correctly,
 				// but there's no point in continuing to retry as a confirmed block should be available
 				// on our connection.
-				// This nil entry in batch.receipts[blockIndex] triggers a reset.
+				// This nil entry in the receipts result triggers a reset.
 				retry = false
-				err = i18n.WrapError(ctx, rpcErr, msgs.MsgBlockIndexerConfirmedBlockNotFound, batch.blocks[blockIndex].Hash, batch.blocks[blockIndex].Number)
+				err = i18n.WrapError(ctx, rpcErr, msgs.MsgBlockIndexerConfirmedBlockNotFound, block.Hash, block.Number)
 			}
 			return retry, err
 		}
 		return false, nil
 	})
-	batch.receiptResults[blockIndex] = err
-	if err == nil {
-		validationErr := bi.validateBlockReceipts(ctx, batch.blocks[blockIndex], batch.receipts[blockIndex])
-		if validationErr != nil {
+	return receipts, err
+}
+
+// mergeSiblingReceipts expands a rank-0 block into all of its parallel sibling ranks,
+// fetching and validating receipts per rank, then merging them in rank order.
+// Sibling transactions are appended to block.Transactions so positional indexing
+// in writeBatch stays aligned with the merged receipts.
+func (bi *blockIndexer) mergeSiblingReceipts(ctx context.Context, block *BlockInfoJSONRPC, receipts []*TXReceiptJSONRPC) ([]*TXReceiptJSONRPC, error) {
+	allRanks, err := bi.blockListener.getAllBlockInfosByNumber(ctx, block.Number)
+	if err != nil {
+		return nil, err
+	}
+	if len(allRanks) == 0 || !allRanks[0].Hash.Equals(block.Hash) {
+		// The rank-0 block at this height changed while we were dispatching - treat
+		// like a confirmed block that is no longer available, which triggers a reset
+		return nil, i18n.NewError(ctx, msgs.MsgBlockIndexerConfirmedBlockNotFound, block.Hash, block.Number)
+	}
+	for _, sibling := range allRanks[1:] {
+		if len(sibling.Transactions) == 0 {
+			continue
+		}
+		siblingReceipts, err := bi.getBlockReceipts(ctx, sibling, fmt.Sprintf("%s/%d", sibling.Hash.String(), sibling.Number))
+		if err != nil {
+			return nil, err
+		}
+		if err := bi.validateBlockReceipts(ctx, sibling, siblingReceipts); err != nil {
 			log.L(ctx).Errorf(
 				"Receipt validation failed block=%+v receipts=%+v error=%s",
-				batch.blocks[blockIndex],
-				batch.receipts[blockIndex],
-				validationErr,
+				sibling,
+				siblingReceipts,
+				err,
 			)
-			batch.receiptResults[blockIndex] = validationErr
+			return nil, err
 		}
+		receipts = append(receipts, siblingReceipts...)
+		block.Transactions = append(block.Transactions, sibling.Transactions...)
 	}
+	return receipts, nil
+}
+
+func (bi *blockIndexer) hydrateBlock(ctx context.Context, batch *blockWriterBatch, blockIndex int) {
+	defer batch.wg.Done()
+	block := batch.blocks[blockIndex]
+	receipts, err := bi.getBlockReceipts(ctx, block, batch.summaries[blockIndex])
+	if err == nil {
+		err = bi.validateBlockReceipts(ctx, block, receipts)
+	}
+	if err == nil && bi.parallelBlocks {
+		receipts, err = bi.mergeSiblingReceipts(ctx, block, receipts)
+	}
+	if err != nil {
+		log.L(ctx).Errorf(
+			"Receipt hydration failed block=%+v error=%s",
+			block,
+			err,
+		)
+	}
+	batch.receipts[blockIndex] = receipts
+	batch.receiptResults[blockIndex] = err
 }
 
 func (bi *blockIndexer) validateBlockReceipts(ctx context.Context, block *BlockInfoJSONRPC, receipts []*TXReceiptJSONRPC) error {
@@ -633,6 +683,10 @@ func (bi *blockIndexer) writeBatch(ctx context.Context, batch *blockWriterBatch)
 		newHighestBlock.Timestamp = int64(block.Timestamp)
 		blocks = append(blocks, bi.blockInfoToIndexedBlock(block))
 		log.L(ctx).Debugf("Indexing %d transactions from block %d", len(batch.receipts[i]), block.Number)
+		// Log indices are assigned positionally across the (possibly rank-merged) receipts
+		// so the (block_number, transaction_index, log_index) key stays unique when
+		// parallel sibling blocks contribute transactions at the same height
+		logIndex := int64(0)
 		for txIndex, r := range batch.receipts[i] {
 			result := pldapi.TXResult_FAILURE.Enum()
 			if r.Status.BigInt().Int64() == 1 {
@@ -663,6 +717,9 @@ func (bi *blockIndexer) writeBatch(ctx context.Context, batch *blockWriterBatch)
 			transactions = append(transactions, &txn.IndexedTransaction)
 			for _, l := range r.Logs {
 				event := bi.logToIndexedEvent(l)
+				event.TransactionIndex = int64(txIndex)
+				event.LogIndex = logIndex
+				logIndex++
 				log.L(ctx).Debugf("Indexed event %d/%d/%d: %s", event.BlockNumber, event.TransactionIndex, event.LogIndex, event.Signature)
 				events = append(events, event)
 			}
