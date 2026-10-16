@@ -169,4 +169,6 @@ var (
 	MsgUnknownSmtType                        = pde("PD210140", "Unknown states merkle tree type: %d")
 	MsgErrorDecodePublicKeyFromHex           = pde("PD210141", "Failed to decode public key from compressed hex. %s")
 	MsgErrorDecodePrivateKey                 = pde("PD210142", "Failed to decode private key. %s")
+	MsgErrorDecodeSetERC20Call               = pde("PD210143", "Failed to decode the setERC20 call. %s")
+	MsgMissingERC20Param                     = pde("PD210144", "Parameter 'erc20' is required")
 )

@@ -40,6 +40,7 @@ const (
 	METHOD_DEPOSIT         = "deposit"
 	METHOD_WITHDRAW        = "withdraw"
 	METHOD_BALANCE_OF      = "balanceOf"
+	METHOD_SET_ERC20       = "setERC20"
 )
 
 type InitializerParams struct {
@@ -108,6 +109,10 @@ type WithdrawParams struct {
 
 type FungibleBalanceOfParam struct {
 	Account string `json:"account"`
+}
+
+type SetERC20Params struct {
+	ERC20 *pldtypes.EthAddress `json:"erc20"`
 }
 
 type BalanceOfResult struct {

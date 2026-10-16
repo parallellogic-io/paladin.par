@@ -359,6 +359,8 @@ func (z *Zeto) GetHandler(method, tokenName string) types.DomainHandler {
 		return fungible.NewDepositHandler(z.name, z.coinSchema)
 	case types.METHOD_WITHDRAW:
 		return fungible.NewWithdrawHandler(z.name, z.Callbacks, z.coinSchema, z.merkleTreeRootSchema, z.merkleTreeNodeSchema)
+	case types.METHOD_SET_ERC20:
+		return fungible.NewSetERC20Handler(z.name)
 	default:
 		return nil
 	}
@@ -432,7 +434,10 @@ func validateTransactionCommon[T any](
 
 	handler := getHandler(functionABI.Name, domainConfig.TokenName)
 	handlerValue := reflect.ValueOf(handler)
-	if abi == nil || handlerValue.IsNil() {
+	// !IsValid() covers a nil interface (e.g. unknown function), which would
+	// otherwise panic in IsNil(); IsNil() then covers a non-nil interface
+	// holding a nil pointer
+	if abi == nil || !handlerValue.IsValid() || handlerValue.IsNil() {
 		var zero T
 		return nil, zero, i18n.NewError(ctx, msgs.MsgUnknownFunction, functionABI.Name)
 	}
