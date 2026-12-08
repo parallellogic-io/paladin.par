@@ -15,7 +15,7 @@
 import PaladinClient, {
   PenteFactory,
 } from "@lfdecentralizedtrust/paladin-sdk";
-import { checkDeploy, DEFAULT_POLL_TIMEOUT } from "paladin-example-common";
+import { checkDeploy, LONG_POLL_TIMEOUT } from "paladin-example-common";
 import storageJson from "./abis/Storage.json";
 import { PrivateStorage } from "./helpers/storage";
 import * as fs from 'fs';
@@ -46,7 +46,7 @@ async function main(): Promise<boolean> {
     members: [verifierNode1, verifierNode2],
     evmVersion: "shanghai",
     externalCallsEnabled: true,
-  }).waitForDeploy(DEFAULT_POLL_TIMEOUT);
+  }).waitForDeploy(LONG_POLL_TIMEOUT);
   if (!checkDeploy(memberPrivacyGroup)) return false;
 
   logger.log(`Privacy group created, ID: ${memberPrivacyGroup?.group.id}`);
@@ -57,7 +57,7 @@ async function main(): Promise<boolean> {
     abi: storageJson.abi,
     bytecode: storageJson.bytecode,
     from: verifierNode1.lookup,
-  }).waitForDeploy(DEFAULT_POLL_TIMEOUT);
+  }).waitForDeploy(LONG_POLL_TIMEOUT);
   if (!contractAddress) {
     logger.error("Failed to deploy the contract. No address returned.");
     return false;
@@ -78,7 +78,7 @@ async function main(): Promise<boolean> {
     from: verifierNode1.lookup,
     function: "store",
     data: { num: valueToStore },
-  }).waitForReceipt(DEFAULT_POLL_TIMEOUT);
+  }).waitForReceipt(LONG_POLL_TIMEOUT);
   
   // Validate store transaction was successful
   if (!storeReceipt?.success) {

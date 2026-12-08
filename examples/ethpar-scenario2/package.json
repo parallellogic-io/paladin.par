@@ -1,0 +1,24 @@
+{
+  "name": "paladin-example-ethpar-scenario2",
+  "version": "0.0.1",
+  "description": "Ethpar Token (EPAR) via Zeto: private transfer + public send (public-private.puml)",
+  "main": "build/index.js",
+  "scripts": {
+    "build": "tsc",
+    "start": "ts-node ./src/index.ts",
+    "start:prod": "node ./build/index.js",
+    "verify": "ts-node ./src/verify-privacy.ts",
+    "sync-abi": "node scripts/sync-stablecoin.mjs"
+  },
+  "author": "",
+  "license": "Apache-2.0",
+  "devDependencies": {
+    "@types/node": "^22.19.0",
+    "ts-node": "^10.9.2",
+    "typescript": "^5.9.3"
+  },
+  "dependencies": {
+    "@lfdecentralizedtrust/paladin-sdk": "file:../../sdk/typescript",
+    "paladin-example-common": "file:../common"
+  }
+}
